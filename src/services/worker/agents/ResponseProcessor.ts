@@ -19,6 +19,7 @@ import type { SessionManager } from '../SessionManager.js';
 import type { WorkerRef, StorageResult } from './types.js';
 import { broadcastObservation, broadcastSummary } from './ObservationBroadcaster.js';
 import { telemetryBuffer } from '../../telemetry/buffer.js';
+import { dedupJudgeEnabled, applyDedupJudge } from '../../reinforcement/dedup-judge.js';
 
 type ObservationFileEvidenceMessage = Pick<PendingMessage, 'type' | 'tool_name' | 'tool_input'>;
 
@@ -400,12 +401,24 @@ export async function processAgentResponse(
     agent_id: context.pendingAgentId
   }));
 
+  // Phase 3 (opt-in): semantic dedup judge. Folds near-duplicate observations
+  // into existing rows (reinforce instead of insert). Default off; fully
+  // defensive — any failure stores the original batch unchanged.
+  let observationsToStore = labeledObservations;
+  if (dedupJudgeEnabled() && labeledObservations.length > 0) {
+    try {
+      observationsToStore = await applyDedupJudge(sessionStore.db, labeledObservations, context.project);
+    } catch (error) {
+      logger.warn('DEDUP', 'Dedup pass failed — storing all observations', {}, error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
   let result: ReturnType<typeof sessionStore.storeObservations>;
   try {
     result = sessionStore.storeObservations(
       session.memorySessionId,
       context.project,
-      labeledObservations,
+      observationsToStore,
       summaryForStore,
       context.promptNumber,
       discoveryTokens,

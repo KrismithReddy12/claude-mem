@@ -4,6 +4,7 @@ import { homedir } from 'os';
 import { existsSync, unlinkSync } from 'fs';
 import { Database } from 'bun:sqlite';
 import { DB_PATH } from '../../shared/paths.js';
+import { recordSurfaced } from '../reinforcement/persist.js';
 import { logger } from '../../utils/logger.js';
 import { getProjectContext } from '../../utils/project-name.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
@@ -63,6 +64,33 @@ function initializeDatabase(): Database | null {
       return null;
     }
     throw error;
+  }
+}
+
+/**
+ * Surfacing counts are soft signal, not correctness. The read connection above
+ * is deliberately read-only and has to survive a missing database or an
+ * EXCLUSIVE lock held by the worker (tests/context/context-builder-readonly),
+ * so the Phase 4 write-back gets its own short-lived writable connection with a
+ * tight busy timeout instead. Every failure is swallowed: a missed count costs
+ * a little ranking accuracy, never an injection.
+ */
+const SURFACING_WRITE_TIMEOUT_MS = 250;
+
+function recordSurfacedBestEffort(observationIds: number[]): void {
+  if (observationIds.length === 0) return;
+
+  let writable: Database | null = null;
+  try {
+    writable = new Database(DB_PATH, { readonly: false, create: false });
+    writable.run(`PRAGMA busy_timeout = ${SURFACING_WRITE_TIMEOUT_MS}`);
+    recordSurfaced(writable, observationIds);
+  } catch (error: unknown) {
+    logger.debug('DB', 'Surfacing count skipped', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  } finally {
+    writable?.close();
   }
 }
 
@@ -211,6 +239,13 @@ export async function generateContextWithStats(
       input?.session_id,
       forHuman
     );
+
+    // Phase 4: count this surfacing only for real agent injection — not human
+    // previews (forHuman) or full dumps — so relevance_count reflects genuine
+    // context delivery and can feed back into ranking.
+    if (!forHuman && !input?.full) {
+      recordSurfacedBestEffort(observations.map(o => o.id));
+    }
 
     return { text: output, stats: buildInjectStats(observations, summaries, Boolean(input?.full)) };
   } finally {
